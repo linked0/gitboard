@@ -10,7 +10,7 @@
 import { createServer } from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { readdir, stat, readFile } from 'node:fs/promises';
-import { existsSync, openSync, closeSync } from 'node:fs';
+import { existsSync, openSync, closeSync, writeSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import { join, dirname, basename, relative, resolve, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -317,14 +317,41 @@ const started = new Map();   // key -> { pid, at }
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const starting = (key) => { const s = started.get(key); return !!s && Date.now() - s.at < 90000 && alive(s.pid); };
 
-function runService(svc) {
+// The pids listening on a TCP port, never gitboard itself.
+function listeners(port) {
+  return new Promise((ok) => execFile('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], (err, out) =>
+    ok([...new Set(String(out || '').split('\n').map(Number).filter((p) => p > 1 && p !== process.pid))])));
+}
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ▶ Run on a port something else still holds (jay, 2026-12-01: "make the gitboard kill the already used port"): a dev server
+// that hung or lost its terminal keeps the port without answering, so the probe says "not running" and the new one dies with
+// EADDRINUSE. Whatever listens on the card's own port is asked to stop (SIGTERM, so anvil still dumps its state), then
+// SIGKILLed after 3 s. Only the card's port, and never gitboard's own — on 2026-12-01 the port in the way was 4321, gitboard's,
+// leaked to the children through PORT (fixed below), and killing "the used port" there would have killed the dashboard.
+async function freePort(port) {
+  if (port === PORT) throw new Error(`:${port} is gitboard's own port`);
+  const pids = await listeners(port);
+  if (!pids.length) return [];
+  for (const p of pids) { try { process.kill(p, 'SIGTERM'); } catch {} }
+  for (let i = 0; i < 30 && (await listeners(port)).length; i++) await pause(100);
+  for (const p of await listeners(port)) { try { process.kill(p, 'SIGKILL'); } catch {} }
+  for (let i = 0; i < 10 && (await listeners(port)).length; i++) await pause(100);
+  if ((await listeners(port)).length) throw new Error(`:${port} is still held after SIGKILL`);
+  return pids;
+}
+
+function runService(svc, freed = []) {
   const cwd = join(homedir(), 'work', svc.run.cwd);
   if (!existsSync(cwd)) throw new Error(`no such folder: ~/work/${svc.run.cwd}`);
   const log = join(LOGS, `gitboard-run-${svc.key}.log`);
   const fd = openSync(log, 'a');
+  writeSync(fd, `\n── gitboard ▶ Run ${new Date().toISOString()}${freed.length ? ` — freed :${svc.port} (stopped pid ${freed.join(', ')})` : ''}\n`);
   // launchd's PATH has node's bin and Homebrew; add Foundry, as an interactive shell would
   const PATH = [dirname(process.execPath), join(homedir(), '.foundry/bin'), process.env.PATH || '/usr/bin:/bin'].join(':');
-  const child = spawn(svc.run.cmd[0], svc.run.cmd.slice(1), { cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, PATH } });
+  // PORT is the card's own port: gitboard's PORT=4321 (its launchd plist) used to leak into every child, and a dev script with
+  // no -p of its own (Verex API and web) then tried 4321 and died with EADDRINUSE (2026-12-01). A script with -p ignores it.
+  const child = spawn(svc.run.cmd[0], svc.run.cmd.slice(1), { cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, PATH, PORT: String(svc.port) } });
   closeSync(fd);
   child.unref();
   started.set(svc.key, { pid: child.pid, at: Date.now() });
@@ -397,7 +424,12 @@ const server = createServer(async (req, res) => {
       const now = await probeHttp(`http://127.0.0.1:${svc.port}${svc.path || '/'}`);
       if (now.state === 'up') return json(res, 409, { error: 'already running' });
       if (starting(svc.key)) return json(res, 409, { error: 'already starting' });
-      return json(res, 200, { ok: true, ...runService(svc) });
+      if (svc.kind === 'rpc') {   // the chain ("do not kill"): never freed from here — say who holds the port instead
+        const held = await listeners(svc.port);
+        if (held.length) return json(res, 409, { error: `:${svc.port} is held by pid ${held.join(', ')} — the chain is never killed from gitboard` });
+      }
+      const freed = svc.kind === 'rpc' ? [] : await freePort(svc.port);   // held but not answering: stop the holder first
+      return json(res, 200, { ok: true, freed, ...runService(svc, freed) });
     }
     if (url.pathname === '/' || url.pathname === '/index.html') return serveStatic(res, 'index.html');
     if (url.pathname === '/app.js') return serveStatic(res, 'app.js');
