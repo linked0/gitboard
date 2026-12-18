@@ -180,6 +180,59 @@ async function detail(dir) {
   };
 }
 
+// --- repo page: every branch (jay, 2026-12-07) ----------------------------
+//
+// "make this site should show all the branches if I click a repo that should be a new page". Clicking a card opens
+// /repo?path=…, which lists every local and remote branch with its last commit, its upstream state, how far it is
+// ahead of / behind the repo's base branch, and which worktree has it checked out. Still read-only: for-each-ref,
+// symbolic-ref and rev-parse only. `%(ahead-behind:…)` needs git 2.41+; on an older git those counts are left empty.
+
+// The branch the others are compared with: origin/HEAD's name when there is a local branch of that name, else main,
+// else master. None of them → null, and the page shows no "vs base" counts.
+async function baseBranch(dir) {
+  const head = await git(dir, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+  const fromOrigin = head.ok ? head.out.trim().replace(/^origin\//, '') : '';
+  for (const name of [...new Set([fromOrigin, 'main', 'master'].filter(Boolean))]) {
+    if ((await git(dir, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])).ok) return name;
+  }
+  return null;
+}
+
+const REF_FIELDS = ['%(HEAD)', '%(refname)', '%(refname:short)', '%(symref)', '%(upstream:short)', '%(upstream:track,nobracket)',
+  '%(worktreepath)', '%(objectname:short)', '%(contents:subject)', '%(committerdate:relative)', '%(committerdate:unix)', '%(authorname)'];
+
+function parseRef(line, withBase) {
+  const f = line.split('\u0000');
+  const [head, full, name, symref, upstream, track, worktreePath, hash, subject, when, unix, author, ab] = f;
+  let vsBase = null;
+  if (withBase && ab && /^\d+ \d+$/.test(ab.trim())) {
+    const [ahead, behind] = ab.trim().split(' ').map(Number);
+    vsBase = { ahead, behind };
+  }
+  return {
+    full, name, symref, current: head.trim() === '*',
+    upstream: upstream || null, track: track || '', worktreePath: worktreePath || null,
+    last: { hash, subject, when, unix: Number(unix) || 0, author }, vsBase,
+  };
+}
+
+async function branches(dir) {
+  const base = await baseBranch(dir);
+  const list = (fields) => git(dir, ['for-each-ref', '--sort=-committerdate', `--format=${fields.join('%00')}`, 'refs/heads/', 'refs/remotes/']);
+  let withBase = !!base;
+  let res = await list(base ? [...REF_FIELDS, `%(ahead-behind:refs/heads/${base})`] : REF_FIELDS);
+  if (!res.ok && withBase) { withBase = false; res = await list(REF_FIELDS); }   // git < 2.41: no ahead-behind atom
+  const refs = res.out.split('\n').filter(Boolean).map((l) => parseRef(l, withBase));
+  const local = refs.filter((r) => r.full.startsWith('refs/heads/'));
+  const remote = refs.filter((r) => r.full.startsWith('refs/remotes/') && !r.symref);   // drop origin/HEAD
+  // A remote branch that some local branch tracks says so, so the two lists read as one picture.
+  const trackedBy = new Map(local.filter((b) => b.upstream).map((b) => [b.upstream, b.name]));
+  for (const r of remote) r.trackedBy = trackedBy.get(r.name) || null;
+  // The checked-out branch first, then newest commit first (for-each-ref already sorted by date).
+  local.sort((a, b) => (b.current - a.current) || (b.last.unix - a.last.unix));
+  return { base, local, remote };
+}
+
 // --- services ------------------------------------------------------------
 //
 // "Which parts of Jayverse are actually up on this machine right now?" (jay,
@@ -205,6 +258,8 @@ const SERVICES = [
   { key: 'wallet',   name: 'Wallet',        port: 3060, repo: 'jayverse-wallet',  blurb: 'embedded wallet + MV3 extension', run: { cwd: 'jayverse-wallet', cmd: ['pnpm', 'dev'] } },
   { key: 'game',     name: 'Game',          port: 3050, repo: 'jayverse-game',    blurb: '3D street — Three.js, also embedded at Rabbit /game', run: { cwd: 'jayverse-game', cmd: ['pnpm', 'dev'] } },
   { key: 'number',   name: 'Number',        port: 3090, repo: 'jayverse-number',  blurb: 'maths and investment notes', run: { cwd: 'jayverse-number', cmd: ['pnpm', 'dev'] } },
+  // x402 facilitator (2026-12-01): verifies and settles jUSD payments on the devnet for Rabbit's /api/x402/quote.
+  { key: 'facilitator', name: 'x402 facilitator', port: 4402, repo: 'rabbit', blurb: 'x402 verify · settle — jUSD on the devnet', path: '/healthz', run: { cwd: 'rabbit', cmd: ['pnpm', 'facilitator'] } },
   { key: 'gitboard', name: 'gitboard',      port: 4321, repo: 'gitboard',         blurb: 'this dashboard' },
   // Alice briefly pinned openHost to `localhost`, because its page signs in to
   // Firebase and a 100.x address was not on Firebase's authorized list, so the
@@ -413,6 +468,13 @@ const server = createServer(async (req, res) => {
       if (!dirs.includes(path)) return json(res, 404, { error: 'unknown repo' });
       return json(res, 200, await detail(path));
     }
+    if (url.pathname === '/api/branches') {
+      const path = url.searchParams.get('path') || '';
+      const dirs = await discover();   // same guard as /api/repo: only a discovered repo
+      if (!dirs.includes(path)) return json(res, 404, { error: 'unknown repo' });
+      const [summary, b] = await Promise.all([summarize(path), branches(path)]);
+      return json(res, 200, { home: homedir(), repo: summary, ...b });
+    }
     if (url.pathname === '/api/services') return json(res, 200, await services());
     if (url.pathname === '/api/run') {
       if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
@@ -433,6 +495,9 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname === '/' || url.pathname === '/index.html') return serveStatic(res, 'index.html');
     if (url.pathname === '/app.js') return serveStatic(res, 'app.js');
+    if (url.pathname === '/repo' || url.pathname === '/repo.html') return serveStatic(res, 'repo.html');
+    if (url.pathname === '/repo.js') return serveStatic(res, 'repo.js');
+    if (url.pathname === '/style.css') return serveStatic(res, 'style.css');
     res.writeHead(404); res.end('not found');
   } catch (e) {
     json(res, 500, { error: String(e && e.message || e) });

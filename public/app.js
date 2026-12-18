@@ -1,5 +1,5 @@
 // gitboard front-end: two sections over one machine, on one page.
-//   Repos    — poll /api/repos, render cards, expand one on click.
+//   Repos    — poll /api/repos, render cards; a click opens that repo's page (/repo?path=…, every branch — 2026-12-07).
 //   Services — poll /api/services, render which Jayverse dev servers are up.
 // Both are rendered every poll and the page scrolls between them (jay,
 // 2026-09-16: "I can scroll for the status") — a tab would have hidden one
@@ -17,7 +17,6 @@ const svcGrid = document.getElementById('svcGrid');
 let repos = [];
 let roots = [];                // scanned roots, in server order — one section each
 let home = '';                 // for shortening /Users/jay/... to ~/...
-const openPaths = new Set();   // which repo detail panels are expanded
 let timer = null;
 let svcData = { local: [], remote: [] };
 
@@ -49,6 +48,8 @@ function linkHtml(r) {
   return '';
 }
 
+const repoUrl = (path) => `/repo?path=${encodeURIComponent(path)}`;
+
 function cardHtml(r) {
   const cls = r.dirty ? 'dirty' : 'clean';
   const branchCls = r.detached ? 'branch detached' : 'branch';
@@ -59,7 +60,7 @@ function cardHtml(r) {
     <div class="card ${cls}" data-path="${esc(r.path)}">
       <div class="card-head">
         <div class="name-row">
-          <span class="name">${esc(r.name)}</span>
+          <a class="name" href="${esc(repoUrl(r.path))}">${esc(r.name)}</a>
           <span class="parent">${esc(r.parent)}/</span>
           ${linkHtml(r)}
           <span class="badge ${cls}">${r.dirty ? 'DIRTY' : 'clean'}</span>
@@ -71,7 +72,6 @@ function cardHtml(r) {
         </div>
         ${last}
       </div>
-      <div class="detail" data-detail hidden></div>
     </div>`;
 }
 
@@ -126,50 +126,22 @@ function render() {
   }
   emptyEl.hidden = true;
   grid.innerHTML = groupsOf(list).map(groupHtml).join('');
-  for (const path of openPaths) {
-    const card = grid.querySelector(`.card[data-path="${CSS.escape(path)}"]`);
-    if (card) loadDetail(card, path);
-  }
 }
 
-function fileList(items, cls) {
-  if (!items.length) return '';
-  const li = items.map((f) => `<li><span class="code">${esc(f.code)}</span><span>${esc(f.path)}</span></li>`).join('');
-  return `<ul class="files ${cls}">${li}</ul>`;
-}
-
-async function loadDetail(card, path) {
-  const box = card.querySelector('[data-detail]');
-  box.hidden = false;
-  if (!box.dataset.loaded) box.innerHTML = '<span class="spin">Loading…</span>';
-  try {
-    const d = await fetch(`/api/repo?path=${encodeURIComponent(path)}`).then((r) => r.json());
-    box.dataset.loaded = '1';
-    const changed = d.staged.length + d.modified.length + d.untracked.length;
-    const filesSection = changed
-      ? `<section><h4>Changed files (${changed})</h4>
-           ${fileList(d.staged, 'staged')}${fileList(d.modified, 'modified')}${fileList(d.untracked, 'untracked')}</section>`
-      : '<section><h4>Changed files</h4><div class="spin">Working tree clean.</div></section>';
-    const branches = d.branches.map((b) =>
-      `<span class="b ${b.current ? 'current' : ''}">${esc(b.name)}${b.upstream ? ` → ${esc(b.upstream)}` : ''}</span>`).join('');
-    const commits = d.commits.map((c) =>
-      `<li><span class="h">${esc(c.hash)}</span><span class="subj">${esc(c.subject)}</span><span>${esc(c.when)}</span></li>`).join('');
-    box.innerHTML = `
-      ${filesSection}
-      <section><h4>Branches (${d.branches.length})</h4><div class="branches">${branches}</div></section>
-      <section><h4>Recent commits</h4><ul class="commits">${commits}</ul></section>`;
-  } catch {
-    box.innerHTML = '<span class="spin">Failed to load detail.</span>';
-  }
-}
-
+// A click anywhere on a card opens its repo page (jay, 2026-12-07: "if I click a repo that should be a new page").
+// It used to expand the card in place. The name is a real link, so ⌘/Ctrl-click or middle-click opens a new tab;
+// the same keys on the rest of the card do too.
 grid.addEventListener('click', (e) => {
-  const card = e.target.closest('.card');
-  if (!card) return;
-  const path = card.dataset.path;
-  const box = card.querySelector('[data-detail]');
-  if (openPaths.has(path)) { openPaths.delete(path); box.hidden = true; }
-  else { openPaths.add(path); loadDetail(card, path); }
+  const card = e.target.closest('.card[data-path]');
+  if (!card || e.target.closest('a')) return;   // the name link handles itself
+  const url = repoUrl(card.dataset.path);
+  if (e.metaKey || e.ctrlKey) window.open(url, '_blank');
+  else location.href = url;
+});
+grid.addEventListener('auxclick', (e) => {
+  const card = e.target.closest('.card[data-path]');
+  if (!card || e.button !== 1 || e.target.closest('a')) return;
+  window.open(repoUrl(card.dataset.path), '_blank');
 });
 
 // ── services ────────────────────────────────────────────────────────────

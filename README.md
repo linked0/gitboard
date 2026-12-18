@@ -43,8 +43,13 @@ Firebase's authorized domains and the pin became unnecessary.
   carries a `⧉ <n>` chip for how many hang off it. Filtering by a repo name also finds its worktrees.
 - **Dashboard:** one card per repo — name, current branch, ahead/behind, a dirty/clean badge, and
   counts of staged / modified / untracked files, plus the last commit. Dirty repos sort first.
-- **Click a card** to expand: the changed files grouped by state, the branch list (with upstreams),
-  and recent commits.
+- **Click a card** to open its **repo page** (`/repo?path=…`, 2026-12-07). The page lists every local and remote branch.
+  - Each local branch shows its upstream state (↑/↓, or "upstream gone") and any other worktree it is checked out in.
+  - Each remote branch says which local branch tracks it.
+  - Every row shows how far the branch is from the base branch (origin/HEAD's name, else `main`, else `master`). ↑0 is
+    marked "merged", and "Hide merged" hides those rows.
+  - Below the branches: the changed files and the recent commits.
+  - ⌘/Ctrl-click or middle-click opens the page in a new tab.
 - **Controls:** filter by name, "dirty only" toggle, auto-refresh (every 5s), manual refresh.
 
 ## How it works
@@ -55,8 +60,10 @@ at `.git/modules/…` instead, so the two don't get confused).
 
 `server.mjs` walks the roots for directories containing a `.git`, runs read-only git commands
 (`status --porcelain -b`, `log`, `for-each-ref`) in each, and serves the parsed result as JSON to
-the static page in `public/`. The detail endpoint only runs git against a path that was actually
-discovered — never arbitrary input.
+the static page in `public/`. The detail endpoints (`/api/repo`, `/api/branches`) only run git against a path that was
+actually discovered — never arbitrary input. The branch list is one `for-each-ref` over `refs/heads/` and
+`refs/remotes/`, with `%(ahead-behind:<base>)`, which needs git 2.41 or later. On an older git the "vs base" column
+shows "—".
 
 ## Roadmap (v2, not built yet)
 

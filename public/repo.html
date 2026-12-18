@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gitboard · repo</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <div class="top">
+      <a class="back" href="/">← gitboard</a>
+      <span class="roots" id="path"></span>
+    </div>
+    <div class="repo-head" id="head"></div>
+    <div class="controls">
+      <input type="search" id="q" placeholder="Filter branches…" autocomplete="off" />
+      <label class="toggle"><input type="checkbox" id="hideMerged" /> Hide merged</label>
+      <label class="toggle"><input type="checkbox" id="auto" checked /> Auto-refresh</label>
+      <button id="refresh">Refresh</button>
+      <span class="meta" id="meta"></span>
+    </div>
+  </header>
+  <main>
+    <div class="page" id="page">
+      <section class="panel" id="local"></section>
+      <section class="panel" id="remote"></section>
+      <section class="panel" id="files"></section>
+      <section class="panel" id="commits"></section>
+    </div>
+    <div class="empty" id="empty" hidden></div>
+  </main>
+  <script src="/repo.js"></script>
+</body>
+</html>
